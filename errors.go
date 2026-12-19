@@ -35,19 +35,31 @@ func (k Kind) String() string {
 	return fmt.Sprintf("Kind(%d)", int(k))
 }
 
-// Reasons an Error of kind Unavailable gives.
+// Reasons an Error of kind Unavailable gives. They are the same in every
+// Vitnum client.
 const (
-	// ReasonStatus: the server stayed busy (429, 502, 503, 504); see Status.
-	ReasonStatus = "status"
+	// ReasonStatus429 to ReasonStatus504: the server stayed busy with that
+	// status after the attempts or the deadline ran out, or asked for too
+	// long a wait.
+	ReasonStatus429 = "status_429"
+	ReasonStatus502 = "status_502"
+	ReasonStatus503 = "status_503"
+	ReasonStatus504 = "status_504"
+	// ReasonTimeout: an attempt timed out, TLS handshake included.
+	ReasonTimeout = "timeout"
+	// ReasonConnection: a refused, reset or lost connection, a DNS failure,
+	// another network failure, or the caller's context ended (its error is
+	// then in Err).
+	ReasonConnection = "connection"
+	// ReasonTLS: a certificate or TLS failure, not retried.
+	ReasonTLS = "tls"
+	// ReasonConfig: bad local configuration found at send time, such as no
+	// system CA store; not retried.
+	ReasonConfig = "config"
 	// ReasonMalformedReceipt: a 200 or 201 whose body is not a receipt.
 	ReasonMalformedReceipt = "malformed_receipt"
 	// ReasonKeyUnavailable: the key's environment variable is unset or invalid.
 	ReasonKeyUnavailable = "key_unavailable"
-	// ReasonTLS: the TLS handshake failed, for example on an untrusted certificate.
-	ReasonTLS = "tls"
-	// ReasonTransport: a timeout, refused or lost connection, DNS failure or
-	// cancelled context; see Err.
-	ReasonTransport = "transport"
 )
 
 var (
@@ -69,9 +81,9 @@ type Error struct {
 	Kind   Kind
 	Field  string // InvalidEvent
 	Code   string // InvalidEvent, Refused
-	Status int    // Refused; Unavailable with ReasonStatus
+	Status int    // Refused; Unavailable with a status reason
 	Reason string // Unavailable
-	Err    error  // Unavailable with ReasonTLS or ReasonTransport
+	Err    error  // Unavailable: the underlying error, when there is one
 }
 
 func unavailable(reason string, status int, err error) *Error {
@@ -90,9 +102,6 @@ func (e *Error) Error() string {
 		return fmt.Sprintf("vitnum: refused: %d %s", e.Status, e.Code)
 	}
 	msg := "vitnum: unavailable: " + e.Reason
-	if e.Status != 0 {
-		msg += fmt.Sprintf(" %d", e.Status)
-	}
 	if e.Err != nil {
 		msg += ": " + e.Err.Error()
 	}

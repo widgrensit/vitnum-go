@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -245,14 +246,14 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 			}
 			return r, nil
 		}
-		if n >= c.attempts || !time.Now().Add(wait).Before(until) || ctx.Err() != nil {
+		if n >= c.attempts || !time.Now().Add(wait).Before(until) {
 			return Receipt{}, err
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return Receipt{}, unavailable(ReasonTransport, 0, context.Cause(ctx))
+			return Receipt{}, unavailable(ReasonConnection, 0, ctx.Err())
 		case <-timer.C:
 		}
 	}
@@ -260,33 +261,42 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 
 // attempt returns a positive wait when the answer may be retried; err is
 // then what the send returns if it is not.
-func (c *Client) attempt(ctx context.Context, key string, body []byte, timeout time.Duration) (Receipt, *Error, time.Duration) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+func (c *Client) attempt(caller context.Context, key string, body []byte, timeout time.Duration) (Receipt, *Error, time.Duration) {
+	ctx, cancel := context.WithTimeout(caller, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return Receipt{}, unavailable(ReasonTransport, 0, err), 0
+		return Receipt{}, unavailable(ReasonConfig, 0, err), 0
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "vitnum-go/"+Version)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return transportFailure(err)
+		return failure(caller, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
-		return transportFailure(err)
+		return failure(caller, err)
 	}
 	return answer(resp.StatusCode, resp.Header, data)
 }
 
-func transportFailure(err error) (Receipt, *Error, time.Duration) {
-	if lasting(err) {
+func failure(caller context.Context, err error) (Receipt, *Error, time.Duration) {
+	var roots x509.SystemRootsError
+	var nerr net.Error
+	switch {
+	case caller.Err() != nil:
+		return Receipt{}, unavailable(ReasonConnection, 0, caller.Err()), 0
+	case errors.As(err, &roots):
+		return Receipt{}, unavailable(ReasonConfig, 0, err), 0
+	case badTLS(err):
 		return Receipt{}, unavailable(ReasonTLS, 0, err), 0
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &nerr) && nerr.Timeout():
+		return Receipt{}, unavailable(ReasonTimeout, 0, err), transportWait + jitter()
 	}
-	return Receipt{}, unavailable(ReasonTransport, 0, err), transportWait + jitter()
+	return Receipt{}, unavailable(ReasonConnection, 0, err), transportWait + jitter()
 }
 
 func answer(status int, header http.Header, body []byte) (Receipt, *Error, time.Duration) {
@@ -310,17 +320,21 @@ func answer(status int, header http.Header, body []byte) (Receipt, *Error, time.
 		}
 		return Receipt{}, refused(status, obj), 0
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		err := unavailable(ReasonStatus, status, nil)
+		err := busy(status)
 		wait, ok := retryAfter(header.Get("Retry-After"))
 		if !ok {
 			return Receipt{}, err, 0
 		}
 		return Receipt{}, err, wait + jitter()
 	case http.StatusBadGateway, http.StatusGatewayTimeout:
-		return Receipt{}, unavailable(ReasonStatus, status, nil), transportWait + jitter()
+		return Receipt{}, busy(status), transportWait + jitter()
 	default:
 		return Receipt{}, refused(status, decoded(body)), 0
 	}
+}
+
+func busy(status int) *Error {
+	return unavailable("status_"+strconv.Itoa(status), status, nil)
 }
 
 func refused(status int, obj map[string]any) *Error {
@@ -352,20 +366,21 @@ func jitter() time.Duration {
 	return time.Duration(1+rand.IntN(250)) * time.Millisecond
 }
 
-// lasting reports transport failures that a retry cannot fix.
-func lasting(err error) bool {
+// badTLS reports TLS failures, which a retry cannot fix. A plain HTTP
+// server on an https URL is one: net/http reports it as ErrSchemeMismatch.
+func badTLS(err error) bool {
 	var (
 		verify    *tls.CertificateVerificationError
 		authority x509.UnknownAuthorityError
 		hostname  x509.HostnameError
 		cert      x509.CertificateInvalidError
-		roots     x509.SystemRootsError
 		alert     tls.AlertError
 		record    tls.RecordHeaderError
 	)
 	return errors.As(err, &verify) || errors.As(err, &authority) ||
 		errors.As(err, &hostname) || errors.As(err, &cert) ||
-		errors.As(err, &roots) || errors.As(err, &alert) || errors.As(err, &record)
+		errors.As(err, &alert) || errors.As(err, &record) ||
+		errors.Is(err, http.ErrSchemeMismatch)
 }
 
 func receipt(body []byte) (Receipt, bool) {

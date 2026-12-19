@@ -2,6 +2,7 @@ package vitnum
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -200,12 +201,13 @@ func TestAnswers(t *testing.T) {
 		{"503 retry-after missing", []step{answerWith(503, ``), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after abc", []step{answerWith(503, ``, "Retry-After", "abc"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after negative", []step{answerWith(503, ``, "Retry-After", "-5"), created}, 2, time.Second, wantReceipt(seven)},
-		{"503 retry-after 3", []step{answerWith(503, ``, "Retry-After", "3")}, 1, 0, wantUnavailable(ReasonStatus, 503)},
-		{"429 retry-after huge", []step{answerWith(429, ``, "Retry-After", "99999999999999999999999")}, 1, 0, wantUnavailable(ReasonStatus, 429)},
-		{"503 always", []step{answerWith(503, ``, "Retry-After", "0")}, 3, 0, wantUnavailable(ReasonStatus, 503)},
+		{"503 retry-after 3", []step{answerWith(503, ``, "Retry-After", "3")}, 1, 0, wantUnavailable(ReasonStatus503, 503)},
+		{"429 retry-after huge", []step{answerWith(429, ``, "Retry-After", "99999999999999999999999")}, 1, 0, wantUnavailable(ReasonStatus429, 429)},
+		{"503 always", []step{answerWith(503, ``, "Retry-After", "0")}, 3, 0, wantUnavailable(ReasonStatus503, 503)},
 		{"502", []step{answerWith(502, ``), created}, 2, transportWait, wantReceipt(seven)},
 		{"504", []step{answerWith(504, ``), created}, 2, transportWait, wantReceipt(seven)},
-		{"502 always", []step{answerWith(502, ``)}, 3, 2 * transportWait, wantUnavailable(ReasonStatus, 502)},
+		{"502 always", []step{answerWith(502, ``)}, 3, 2 * transportWait, wantUnavailable(ReasonStatus502, 502)},
+		{"504 always", []step{answerWith(504, ``)}, 3, 2 * transportWait, wantUnavailable(ReasonStatus504, 504)},
 		{"301", []step{answerWith(301, `{"error":"moved"}`, "Location", "/v1/events")}, 1, 0, wantRefused(301, "moved")},
 		{"302", []step{answerWith(302, ``, "Location", "/v1/events")}, 1, 0, wantRefused(302, "unknown")},
 		{"303", []step{answerWith(303, ``, "Location", "/v1/events")}, 1, 0, wantRefused(303, "unknown")},
@@ -338,7 +340,7 @@ func TestAttempts(t *testing.T) {
 			t.Parallel()
 			srv := serve(t, answerWith(503, ``, "Retry-After", "0"))
 			_, err := client(t, srv.URL, WithAttempts(n)).Send(t.Context(), event())
-			wantUnavailable(ReasonStatus, 503)(t, Receipt{}, err)
+			wantUnavailable(ReasonStatus503, 503)(t, Receipt{}, err)
 			if srv.hits() != n {
 				t.Errorf("hits %d, want %d", srv.hits(), n)
 			}
@@ -352,7 +354,7 @@ func TestDeadlineStopsRetries(t *testing.T) {
 	c := client(t, srv.URL, WithAttempts(10), WithDeadline(1500*time.Millisecond))
 	start := time.Now()
 	_, err := c.Send(t.Context(), event())
-	wantUnavailable(ReasonStatus, 503)(t, Receipt{}, err)
+	wantUnavailable(ReasonStatus503, 503)(t, Receipt{}, err)
 	if srv.hits() != 2 {
 		t.Errorf("hits %d, want 2", srv.hits())
 	}
@@ -379,7 +381,7 @@ func TestAttemptGetsTimeLeft(t *testing.T) {
 	start := time.Now()
 	_, err := c.Send(t.Context(), event())
 	elapsed := time.Since(start)
-	wantUnavailable(ReasonTransport, 0)(t, Receipt{}, err)
+	wantUnavailable(ReasonTimeout, 0)(t, Receipt{}, err)
 	if !errors.Is(err, context.DeadlineExceeded) || elapsed > 2*time.Second || elapsed < 250*time.Millisecond {
 		t.Errorf("got %v after %v", err, elapsed)
 	}
@@ -453,7 +455,7 @@ func TestConnectionRefusedRetried(t *testing.T) {
 	rt := &counting{rt: http.DefaultTransport}
 	c := client(t, url, WithAttempts(2), WithHTTPClient(&http.Client{Transport: rt}))
 	_, err := c.Send(t.Context(), event())
-	wantUnavailable(ReasonTransport, 0)(t, Receipt{}, err)
+	wantUnavailable(ReasonConnection, 0)(t, Receipt{}, err)
 	var op *net.OpError
 	if !errors.As(err, &op) || rt.n.Load() != 2 {
 		t.Errorf("got %v after %d attempts", err, rt.n.Load())
@@ -465,7 +467,7 @@ func TestDNSFailureRetried(t *testing.T) {
 	rt := &counting{rt: http.DefaultTransport}
 	c := client(t, "https://vitnum.invalid", WithAttempts(2), WithHTTPClient(&http.Client{Transport: rt}))
 	_, err := c.Send(t.Context(), event())
-	wantUnavailable(ReasonTransport, 0)(t, Receipt{}, err)
+	wantUnavailable(ReasonConnection, 0)(t, Receipt{}, err)
 	var dns *net.DNSError
 	if !errors.As(err, &dns) || rt.n.Load() != 2 {
 		t.Errorf("got %v after %d attempts", err, rt.n.Load())
@@ -480,15 +482,15 @@ func TestContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := c.Send(ctx, event())
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrUnavailable) {
-		t.Errorf("got %v", err)
+	if e := vitnumError(t, err); e.Reason != ReasonConnection || e.Err != context.Canceled {
+		t.Errorf("got %#v", e)
 	}
 
 	ctx, cancel = context.WithCancel(t.Context())
 	time.AfterFunc(200*time.Millisecond, cancel)
 	start := time.Now()
 	_, err = c.Send(ctx, event())
-	if !errors.Is(err, context.Canceled) || time.Since(start) > 900*time.Millisecond {
+	if e := vitnumError(t, err); e.Reason != ReasonConnection || e.Err != context.Canceled || time.Since(start) > 900*time.Millisecond {
 		t.Errorf("got %v after %v", err, time.Since(start))
 	}
 	if srv.hits() != 1 {
@@ -602,6 +604,58 @@ func TestPlainServerOverTLS(t *testing.T) {
 	}()
 	_, err = client(t, "https://"+ln.Addr().String()).Send(t.Context(), event())
 	wantUnavailable(ReasonTLS, 0)(t, Receipt{}, err)
+}
+
+func TestPlainHTTPOnHTTPSURL(t *testing.T) {
+	t.Parallel()
+	srv := &tlsServer{recorder: &recorder{}}
+	srv.Server = httptest.NewUnstartedServer(srv.handle([]step{created}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			srv.conns.Add(1)
+		}
+	}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	url := strings.Replace(srv.URL, "http://", "https://", 1)
+	_, err := client(t, url).Send(t.Context(), event())
+	wantUnavailable(ReasonTLS, 0)(t, Receipt{}, err)
+	if !errors.Is(err, http.ErrSchemeMismatch) || srv.conns.Load() != 1 || srv.hits() != 0 {
+		t.Errorf("got %v after %d connections", err, srv.conns.Load())
+	}
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "timed out" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func TestFailureReasons(t *testing.T) {
+	t.Parallel()
+	ended, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	<-ended.Done()
+	cases := []struct {
+		caller context.Context
+		err    error
+		reason string
+		retry  bool
+	}{
+		{t.Context(), x509.SystemRootsError{}, ReasonConfig, false},
+		{t.Context(), fmt.Errorf("dial: %w", timeoutError{}), ReasonTimeout, true},
+		{t.Context(), context.DeadlineExceeded, ReasonTimeout, true},
+		{t.Context(), tls.AlertError(42), ReasonTLS, false},
+		{t.Context(), io.ErrUnexpectedEOF, ReasonConnection, true},
+		{ended, context.DeadlineExceeded, ReasonConnection, false},
+	}
+	for _, c := range cases {
+		_, e, wait := failure(c.caller, c.err)
+		if e.Reason != c.reason || (wait > 0) != c.retry || e.Err == nil {
+			t.Errorf("%v: got %s, wait %v", c.err, e.Reason, wait)
+		}
+	}
 }
 
 func TestURL(t *testing.T) {
@@ -772,9 +826,9 @@ func TestErrorText(t *testing.T) {
 		"vitnum: event id conflict":              ErrEventIDConflict,
 		"vitnum: invalid event: kind: too_long":  {Kind: InvalidEvent, Field: "kind", Code: "too_long"},
 		"vitnum: refused: 404 unknown":           {Kind: Refused, Status: 404, Code: "unknown"},
-		"vitnum: unavailable: status 503":        unavailable(ReasonStatus, 503, nil),
+		"vitnum: unavailable: status_503":        busy(503),
 		"vitnum: unavailable: malformed_receipt": unavailable(ReasonMalformedReceipt, 0, nil),
-		"vitnum: unavailable: transport: lost":   unavailable(ReasonTransport, 0, errors.New("lost")),
+		"vitnum: unavailable: connection: lost":  unavailable(ReasonConnection, 0, errors.New("lost")),
 	}
 	for want, e := range cases {
 		if e.Error() != want {
@@ -786,9 +840,9 @@ func TestErrorText(t *testing.T) {
 		t.Errorf("kinds %s", kinds)
 	}
 	inner := errors.New("inner")
-	e := unavailable(ReasonTransport, 0, inner)
+	e := unavailable(ReasonConnection, 0, inner)
 	if !errors.Is(e, inner) || !errors.Is(e, ErrUnavailable) || errors.Is(e, ErrRefused) ||
-		errors.Is(ErrUnavailable, e) || errors.Is(e, unavailable(ReasonTransport, 0, nil)) {
+		errors.Is(ErrUnavailable, e) || errors.Is(e, unavailable(ReasonConnection, 0, nil)) {
 		t.Error("errors.Is")
 	}
 }

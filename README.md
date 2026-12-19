@@ -33,7 +33,11 @@ The key is read from `VITNUM_KEY` for every send, so it can be rotated and is
 not held in the client; `vitnum.WithKeyEnv` names another variable and
 `vitnum.WithKey` takes the key itself. A failed send returns a `*vitnum.Error`:
 test it with `errors.Is(err, vitnum.ErrUnauthorized)` and the other `Err`
-values, or read it with `errors.As`. The client is safe for concurrent use.
+values, or read it with `errors.As`. An unavailable server gives a `Reason`
+(`status_429`, `status_502`, `status_503`, `status_504`, `timeout`,
+`connection`, `tls`, `config`, `malformed_receipt` or `key_unavailable`) and
+the underlying error through `Unwrap`; a cancelled context is `connection`.
+The client is safe for concurrent use.
 
 ## Content as a commitment
 
@@ -44,7 +48,8 @@ hash, err := vitnum.CommitmentOf(commitmentKey, map[string]any{"prompt": prompt,
 `CommitmentOf` is the HMAC-SHA256, under a key of at least 32 bytes that you
 keep, of the content's RFC 8785 canonical JSON, so it can be recomputed from
 your own copy in any language. Send it as `PayloadHash`; `Payload` sends the
-content itself.
+content itself. Give at most one: an event with both is an error before
+anything is sent.
 
 ## Retries, redirects, TLS
 
