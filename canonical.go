@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +23,23 @@ import (
 const (
 	minCommitmentKey = 32
 	maxSafeInt       = 1<<53 - 1
+	maxDepth         = 1000
 )
+
+var (
+	errUTF8  = errors.New("vitnum: string is not valid UTF-8")
+	errDepth = errors.New("vitnum: nested deeper than 1000 levels, or a cycle")
+	// numberGrammar is RFC 8259's number.
+	numberGrammar = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
+	escapes       [0x20]string
+)
+
+func init() {
+	for c := range escapes {
+		escapes[c] = fmt.Sprintf(`\u%04x`, c)
+	}
+	escapes['\b'], escapes['\t'], escapes['\n'], escapes['\f'], escapes['\r'] = `\b`, `\t`, `\n`, `\f`, `\r`
+}
 
 // Commitment returns the lowercase hex HMAC-SHA256 of data under key, as
 // Event.PayloadHash wants it. The key must be at least 32 bytes and kept by
@@ -57,19 +75,23 @@ func NewEventID() string {
 // encoding/json decodes into an any, or nil, bool, string, any Go integer
 // or float, json.Number, map[string]any and []any, nested. A json.RawMessage
 // is parsed strictly first: duplicate keys and unpaired surrogate escapes are
-// refused.
+// refused. Any other value, such as a struct or map[string]string, is
+// encoded with encoding/json and then parsed the same strict way. A float32
+// is taken at its own shortest digits, as encoding/json writes it.
 //
 // Refused: NaN and infinities, integers beyond 2^53-1 in magnitude, strings
-// that are not valid UTF-8, and any other type.
+// that are not valid UTF-8, json.Number values that are not JSON numbers,
+// nesting deeper than 1000 levels and cyclic values.
 func Canonical(v any) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := canonical(&buf, v); err != nil {
+	if err := canonical(&buf, v, 0); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func canonical(buf *bytes.Buffer, v any) error {
+// depth counts the arrays and objects around v.
+func canonical(buf *bytes.Buffer, v any, depth int) error {
 	switch v := v.(type) {
 	case nil:
 		buf.WriteString("null")
@@ -80,7 +102,8 @@ func canonical(buf *bytes.Buffer, v any) error {
 	case float64:
 		return float(buf, v)
 	case float32:
-		return float(buf, float64(v))
+		f, _ := strconv.ParseFloat(strconv.FormatFloat(float64(v), 'g', -1, 32), 64)
+		return float(buf, f)
 	case int:
 		return integer(buf, int64(v))
 	case int8:
@@ -104,31 +127,95 @@ func canonical(buf *bytes.Buffer, v any) error {
 	case json.Number:
 		return number(buf, v)
 	case json.RawMessage:
-		parsed, err := parse(v)
+		parsed, err := parse(v, depth)
 		if err != nil {
 			return err
 		}
-		return canonical(buf, parsed)
+		return canonical(buf, parsed, depth)
 	case []any:
+		if depth >= maxDepth {
+			return errDepth
+		}
 		buf.WriteByte('[')
 		for i, item := range v {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			if err := canonical(buf, item); err != nil {
+			if err := canonical(buf, item, depth+1); err != nil {
 				return err
 			}
 		}
 		buf.WriteByte(']')
 	case map[string]any:
-		return object(buf, v)
+		return object(buf, v, depth)
 	default:
-		return fmt.Errorf("vitnum: canonical: unsupported type %T", v)
+		if err := walk(reflect.ValueOf(v), depth); err != nil {
+			return err
+		}
+		data, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("vitnum: canonical: %w", err)
+		}
+		return canonical(buf, json.RawMessage(data), depth)
 	}
 	return nil
 }
 
-func object(buf *bytes.Buffer, m map[string]any) error {
+// walk refuses strings that are not valid UTF-8, which encoding/json would
+// silently replace, and nesting deeper than maxDepth, which a cycle reaches.
+func walk(v reflect.Value, depth int) error {
+	if depth > maxDepth {
+		return errDepth
+	}
+	switch v.Kind() {
+	case reflect.String:
+		if !utf8.ValidString(v.String()) {
+			return errUTF8
+		}
+	case reflect.Interface:
+		if !v.IsNil() {
+			return walk(v.Elem(), depth)
+		}
+	case reflect.Pointer:
+		if !v.IsNil() {
+			return walk(v.Elem(), depth+1)
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			if err := walk(it.Key(), depth+1); err != nil {
+				return err
+			}
+			if err := walk(it.Value(), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return nil
+		}
+		for i := range v.Len() {
+			if err := walk(v.Index(i), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		t := v.Type()
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if (f.IsExported() || f.Anonymous) && f.Tag.Get("json") != "-" {
+				if err := walk(v.Field(i), depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func object(buf *bytes.Buffer, m map[string]any, depth int) error {
+	if depth >= maxDepth {
+		return errDepth
+	}
 	type entry struct {
 		key   string
 		units []uint16
@@ -136,7 +223,7 @@ func object(buf *bytes.Buffer, m map[string]any) error {
 	entries := make([]entry, 0, len(m))
 	for k := range m {
 		if !utf8.ValidString(k) {
-			return errors.New("vitnum: canonical: key is not valid UTF-8")
+			return errUTF8
 		}
 		entries = append(entries, entry{k, utf16.Encode([]rune(k))})
 	}
@@ -148,7 +235,7 @@ func object(buf *bytes.Buffer, m map[string]any) error {
 		}
 		_ = str(buf, e.key)
 		buf.WriteByte(':')
-		if err := canonical(buf, m[e.key]); err != nil {
+		if err := canonical(buf, m[e.key], depth+1); err != nil {
 			return err
 		}
 	}
@@ -158,32 +245,18 @@ func object(buf *bytes.Buffer, m map[string]any) error {
 
 func str(buf *bytes.Buffer, s string) error {
 	if !utf8.ValidString(s) {
-		return errors.New("vitnum: canonical: string is not valid UTF-8")
+		return errUTF8
 	}
 	buf.WriteByte('"')
 	for i := range len(s) {
-		c := s[i]
-		switch c {
-		case '"':
-			buf.WriteString(`\"`)
-		case '\\':
-			buf.WriteString(`\\`)
-		case '\b':
-			buf.WriteString(`\b`)
-		case '\t':
-			buf.WriteString(`\t`)
-		case '\n':
-			buf.WriteString(`\n`)
-		case '\f':
-			buf.WriteString(`\f`)
-		case '\r':
-			buf.WriteString(`\r`)
+		switch c := s[i]; {
+		case c < 0x20:
+			buf.WriteString(escapes[c])
+		case c == '"' || c == '\\':
+			buf.WriteByte('\\')
+			buf.WriteByte(c)
 		default:
-			if c < 0x20 {
-				fmt.Fprintf(buf, `\u%04x`, c)
-			} else {
-				buf.WriteByte(c)
-			}
+			buf.WriteByte(c)
 		}
 	}
 	buf.WriteByte('"')
@@ -208,16 +281,19 @@ func unsigned(buf *bytes.Buffer, n uint64) error {
 
 func number(buf *bytes.Buffer, n json.Number) error {
 	s := string(n)
+	if !numberGrammar.MatchString(s) {
+		return fmt.Errorf("vitnum: canonical: %q is not a JSON number", s)
+	}
 	if !strings.ContainsAny(s, ".eE") {
 		i, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
-			return fmt.Errorf("vitnum: canonical: number %q: integer beyond 2^53-1 or malformed", s)
+			return fmt.Errorf("vitnum: canonical: integer %s beyond 2^53-1", s)
 		}
 		return integer(buf, i)
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return fmt.Errorf("vitnum: canonical: number %q out of range or malformed", s)
+		return fmt.Errorf("vitnum: canonical: number %s out of range", s)
 	}
 	return float(buf, f)
 }
@@ -271,7 +347,7 @@ func float(buf *bytes.Buffer, f float64) error {
 
 // parse decodes JSON text, refusing what encoding/json would silently
 // change: duplicate keys, unpaired surrogate escapes and invalid UTF-8.
-func parse(data []byte) (any, error) {
+func parse(data []byte, depth int) (any, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("vitnum: canonical: JSON is not valid UTF-8")
 	}
@@ -280,7 +356,7 @@ func parse(data []byte) (any, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	v, err := value(dec)
+	v, err := value(dec, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -290,16 +366,19 @@ func parse(data []byte) (any, error) {
 	return v, nil
 }
 
-func value(dec *json.Decoder) (any, error) {
+func value(dec *json.Decoder, depth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, fmt.Errorf("vitnum: canonical: %w", err)
+	}
+	if (tok == json.Delim('[') || tok == json.Delim('{')) && depth >= maxDepth {
+		return nil, errDepth
 	}
 	switch tok {
 	case json.Delim('['):
 		list := []any{}
 		for dec.More() {
-			item, err := value(dec)
+			item, err := value(dec, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -318,7 +397,7 @@ func value(dec *json.Decoder) (any, error) {
 			if _, dup := obj[key]; dup {
 				return nil, fmt.Errorf("vitnum: canonical: duplicate key %q", key)
 			}
-			item, err := value(dec)
+			item, err := value(dec, depth+1)
 			if err != nil {
 				return nil, err
 			}

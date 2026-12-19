@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -30,7 +31,7 @@ func event() Event {
 	return Event{EventID: "e1", AISystem: "claims-triage", Kind: "model.call", OccurredAt: at}
 }
 
-const receiptBody = `{"event_id":"e1","sequence_num":7,"event_hash":"abc"}`
+const receiptBody = `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab"}`
 
 type step func(w http.ResponseWriter, r *http.Request)
 
@@ -148,7 +149,7 @@ func wantReceipt(want Receipt) func(*testing.T, Receipt, error) {
 	}
 }
 
-var seven = Receipt{EventID: "e1", SequenceNum: 7, EventHash: "abc"}
+var seven = Receipt{EventID: "e1", SequenceNum: 7, EventHash: "abababababababababababababababababababababababababababababababab"}
 
 func TestAnswers(t *testing.T) {
 	t.Parallel()
@@ -161,18 +162,28 @@ func TestAnswers(t *testing.T) {
 	}{
 		{"201", []step{created}, 1, 0, wantReceipt(seven)},
 		{"200 retry of stored", []step{answerWith(200, receiptBody)}, 1, 0, wantReceipt(seven)},
-		{"200 labels", []step{answerWith(200, `{"event_id":"e1","sequence_num":0,"event_hash":"abc","stream":"s","content_mode":"hashed","x":1}`)}, 1, 0,
-			wantReceipt(Receipt{EventID: "e1", EventHash: "abc", Stream: "s", ContentMode: "hashed"})},
-		{"200 labels not strings", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abc","stream":1,"content_mode":null}`)}, 1, 0, wantReceipt(seven)},
+		{"200 labels", []step{answerWith(200, `{"event_id":"e1","sequence_num":0,"event_hash":"abababababababababababababababababababababababababababababababab","stream":"s","content_mode":"hashed","x":1}`)}, 1, 0,
+			wantReceipt(Receipt{EventID: "e1", EventHash: "abababababababababababababababababababababababababababababababab", Stream: "s", ContentMode: "hashed"})},
+		{"200 null labels", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":null,"content_mode":null}`)}, 1, 0, wantReceipt(seven)},
+		{"200 stream not string", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":1}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 stream control char", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":"a\u0001b"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 empty stream", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":""}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 content_mode 65", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","content_mode":"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 content_mode 64", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","content_mode":"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"}`)}, 1, 0,
+			wantReceipt(Receipt{EventID: "e1", SequenceNum: 7, EventHash: "abababababababababababababababababababababababababababababababab", ContentMode: "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"})},
+		{"201 other event_id", []step{answerWith(201, `{"event_id":"e2","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 uppercase hash", []step{answerWith(201, `{"event_id":"e1","sequence_num":7,"event_hash":"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 63 hex hash", []step{answerWith(201, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababa"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 hash not hex", []step{answerWith(201, `{"event_id":"e1","sequence_num":7,"event_hash":"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"200 not json", []step{answerWith(200, `ok`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"200 array", []step{answerWith(200, `[]`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"200 trailing", []step{answerWith(200, receiptBody+`{}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 negative seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":-1,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 float seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1.5,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 exponent seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1e2,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 string seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":"7","event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 negative seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":-1,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 float seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1.5,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 exponent seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1e2,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 string seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":"7","event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"201 no hash", []step{answerWith(201, `{"event_id":"e1","sequence_num":7}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 id not string", []step{answerWith(201, `{"event_id":1,"sequence_num":7,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 id not string", []step{answerWith(201, `{"event_id":1,"sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"401", []step{answerWith(401, `{"error":"unauthorized"}`)}, 1, 0, func(t *testing.T, _ Receipt, err error) {
 			if !errors.Is(err, ErrUnauthorized) || vitnumError(t, err).Kind != Unauthorized {
 				t.Errorf("got %v", err)
@@ -197,7 +208,9 @@ func TestAnswers(t *testing.T) {
 		{"429 retry-after 0", []step{answerWith(429, ``, "Retry-After", "0"), created}, 2, 0, wantReceipt(seven)},
 		{"503 retry-after 1", []step{answerWith(503, ``, "Retry-After", "1"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after 2", []step{answerWith(503, ``, "Retry-After", "2"), created}, 2, 2 * time.Second, wantReceipt(seven)},
-		{"503 retry-after 1 with text", []step{answerWith(503, ``, "Retry-After", "1 second"), created}, 2, time.Second, wantReceipt(seven)},
+		{"503 retry-after 3 with text", []step{answerWith(503, ``, "Retry-After", "3 seconds"), created}, 2, time.Second, wantReceipt(seven)},
+		{"503 retry-after plus sign", []step{answerWith(503, ``, "Retry-After", "+0"), created}, 2, time.Second, wantReceipt(seven)},
+		{"503 retry-after date", []step{answerWith(503, ``, "Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after missing", []step{answerWith(503, ``), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after abc", []step{answerWith(503, ``, "Retry-After", "abc"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after negative", []step{answerWith(503, ``, "Retry-After", "-5"), created}, 2, time.Second, wantReceipt(seven)},
@@ -456,9 +469,13 @@ func TestConnectionRefusedRetried(t *testing.T) {
 	c := client(t, url, WithAttempts(2), WithHTTPClient(&http.Client{Transport: rt}))
 	_, err := c.Send(t.Context(), event())
 	wantUnavailable(ReasonConnection, 0)(t, Receipt{}, err)
-	var op *net.OpError
-	if !errors.As(err, &op) || rt.n.Load() != 2 {
+	if rt.n.Load() != 2 {
 		t.Errorf("got %v after %d attempts", err, rt.n.Load())
+	}
+	_, err = client(t, url, WithAttempts(1)).Send(t.Context(), event())
+	var op *net.OpError
+	if !errors.As(err, &op) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -468,9 +485,13 @@ func TestDNSFailureRetried(t *testing.T) {
 	c := client(t, "https://vitnum.invalid", WithAttempts(2), WithHTTPClient(&http.Client{Transport: rt}))
 	_, err := c.Send(t.Context(), event())
 	wantUnavailable(ReasonConnection, 0)(t, Receipt{}, err)
-	var dns *net.DNSError
-	if !errors.As(err, &dns) || rt.n.Load() != 2 {
+	if rt.n.Load() != 2 {
 		t.Errorf("got %v after %d attempts", err, rt.n.Load())
+	}
+	_, err = client(t, "https://vitnum.invalid", WithAttempts(1)).Send(t.Context(), event())
+	var dns *net.DNSError
+	if !errors.As(err, &dns) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -651,7 +672,7 @@ func TestFailureReasons(t *testing.T) {
 		{ended, context.DeadlineExceeded, ReasonConnection, false},
 	}
 	for _, c := range cases {
-		_, e, wait := failure(c.caller, c.err)
+		_, e, wait := (&Client{}).failure(c.caller, c.err)
 		if e.Reason != c.reason || (wait > 0) != c.retry || e.Err == nil {
 			t.Errorf("%v: got %s, wait %v", c.err, e.Reason, wait)
 		}
@@ -775,6 +796,9 @@ func TestOptionsRefused(t *testing.T) {
 		"deadline 0":       WithDeadline(0),
 		"deadline -1":      WithDeadline(-1),
 		"nil pool":         WithRootCAs(nil),
+		"empty pool":       WithRootCAs(x509.NewCertPool()),
+		"empty pem":        WithRootCAsPEM(nil),
+		"blank pem":        WithRootCAsPEM([]byte(" \n")),
 		"bad pem":          WithRootCAsPEM([]byte("not a certificate")),
 		"nil http client":  WithHTTPClient(nil),
 		"nil option":       nil,
@@ -783,9 +807,13 @@ func TestOptionsRefused(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	pool := x509.NewCertPool()
+	pool := serveTLS(t).pool()
 	if _, err := New("https://h", WithKey(testKey), WithHTTPClient(custom), WithRootCAs(pool)); !errors.Is(err, ErrInvalidOption) {
 		t.Errorf("roots with a custom round tripper: %v", err)
+	}
+	dialTLS := &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no") }}
+	if _, err := New("https://h", WithKey(testKey), WithHTTPClient(&http.Client{Transport: dialTLS}), WithRootCAs(pool)); !errors.Is(err, ErrInvalidOption) {
+		t.Errorf("roots with DialTLSContext: %v", err)
 	}
 }
 
@@ -803,7 +831,21 @@ func TestKeyNeverPrinted(t *testing.T) {
 	}
 	_, sendErr := literal.Send(t.Context(), event())
 	_, newErr := New(srv.URL, WithKey(testKey+" "))
-	values := []any{literal, *literal, env, *env, opts, sendErr, newErr, []*Client{literal}, map[string]any{"c": literal}}
+	type service struct {
+		c    Client
+		Name string
+	}
+	type exported struct{ C Client }
+	values := []any{
+		literal, *literal, env, *env, opts, sendErr, newErr, []*Client{literal}, map[string]any{"c": literal},
+		service{c: *literal}, &service{c: *literal}, exported{*literal}, []Client{*literal}, map[string]Client{"a": *literal},
+	}
+	var text, js strings.Builder
+	slog.New(slog.NewTextHandler(&text, nil)).Info("x", "svc", service{c: *literal}, "client", literal)
+	slog.New(slog.NewJSONHandler(&js, nil)).Info("x", "svc", service{c: *literal}, "client", literal)
+	if strings.Contains(text.String(), testKey) || strings.Contains(js.String(), testKey) {
+		t.Errorf("slog printed the key: %s %s", text.String(), js.String())
+	}
 	for _, v := range values {
 		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
 			if out := fmt.Sprintf(verb, v); strings.Contains(out, testKey) || strings.Contains(out, "0123456789abcdef") {
@@ -835,8 +877,12 @@ func TestErrorText(t *testing.T) {
 			t.Errorf("got %q, want %q", e.Error(), want)
 		}
 	}
-	kinds := fmt.Sprint(Unauthorized, EventIDConflict, InvalidEvent, Refused, Unavailable, Kind(0))
-	if kinds != "unauthorized event_id_conflict invalid_event refused unavailable Kind(0)" {
+	var old Kind = Refused
+	if e := (&Error{Kind: old}); !errors.Is(e, ErrRefused) {
+		t.Error("the deprecated Kind name no longer works")
+	}
+	kinds := fmt.Sprint(Unauthorized, EventIDConflict, InvalidEvent, Refused, Unavailable, ErrorKind(0))
+	if kinds != "unauthorized event_id_conflict invalid_event refused unavailable ErrorKind(0)" {
 		t.Errorf("kinds %s", kinds)
 	}
 	inner := errors.New("inner")

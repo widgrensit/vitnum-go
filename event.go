@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
+	"unicode/utf8"
 )
 
 // Event is one AI event. EventID, AISystem, Kind and one of OccurredAt and
-// OccurredAtText are required; empty optional fields are left out.
+// OccurredAtText are required; empty optional fields are left out. Every
+// string, the payload's included, must be valid UTF-8.
 //
 // Never put personal data in EventID, Kind, TraceID or ParentEventID: they
 // are hashed into the chain in the clear.
@@ -62,6 +65,11 @@ func (e Event) encode() ([]byte, error) {
 	case at == "":
 		at = rfc3339(e.OccurredAt)
 	}
+	for _, field := range []string{e.EventID, e.AISystem, e.Kind, at, e.TraceID, e.ParentEventID, e.PayloadHash} {
+		if !utf8.ValidString(field) {
+			return nil, errUTF8
+		}
+	}
 	b := body{
 		EventID:       e.EventID,
 		AISystem:      e.AISystem,
@@ -72,13 +80,23 @@ func (e Event) encode() ([]byte, error) {
 		PayloadHash:   e.PayloadHash,
 	}
 	if e.Payload != nil {
+		if err := walk(reflect.ValueOf(e.Payload), 0); err != nil {
+			return nil, err
+		}
 		payload, err := marshal(e.Payload)
 		if err != nil {
 			return nil, err
 		}
 		b.Payload = payload
 	}
-	return marshal(b)
+	data, err := marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(data) {
+		return nil, errUTF8
+	}
+	return data, nil
 }
 
 func marshal(v any) ([]byte, error) {
