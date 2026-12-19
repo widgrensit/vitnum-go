@@ -867,6 +867,10 @@ func TestErrorText(t *testing.T) {
 			t.Errorf("got %q, want %q", e.Error(), want)
 		}
 	}
+	var old Kind = Refused
+	if e := (&Error{Kind: old}); !errors.Is(e, ErrRefused) {
+		t.Error("the deprecated Kind name no longer works")
+	}
 	kinds := fmt.Sprint(Unauthorized, EventIDConflict, InvalidEvent, Refused, Unavailable, ErrorKind(0))
 	if kinds != "unauthorized event_id_conflict invalid_event refused unavailable ErrorKind(0)" {
 		t.Errorf("kinds %s", kinds)

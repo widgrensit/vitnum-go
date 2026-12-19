@@ -62,7 +62,7 @@ var ErrInvalidOption = errors.New("vitnum: invalid option")
 // Client sends events. It is safe for concurrent use.
 type Client struct {
 	endpoint string
-	key      func() string
+	key      *secret
 	keyEnv   string
 	injected bool
 	timeout  time.Duration
@@ -70,6 +70,11 @@ type Client struct {
 	deadline time.Duration
 	http     *http.Client
 }
+
+// secret holds a literal key in a closure: fmt and reflection based printers
+// show a func only as an address, even where Client's Format is not called.
+// The pointer keeps Client comparable.
+type secret struct{ get func() string }
 
 type config struct {
 	key      string
@@ -214,12 +219,10 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A literal key is kept in a closure: fmt and reflection based printers
-	// show a func value only as an address, even where Format is not called.
-	var key func() string
+	var key *secret
 	if cfg.keyEnv == "" {
 		literal := cfg.key
-		key = func() string { return literal }
+		key = &secret{func() string { return literal }}
 	}
 	return &Client{
 		endpoint: endpoint,
@@ -243,7 +246,7 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 	}
 	var key string
 	if c.keyEnv == "" {
-		key = c.key()
+		key = c.key.get()
 	} else {
 		var ok bool
 		if key, ok = envKey(c.keyEnv); !ok {

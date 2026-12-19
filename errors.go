@@ -5,6 +5,11 @@ import "fmt"
 // ErrorKind tells the cases of Error apart.
 type ErrorKind int
 
+// Kind is the former name of ErrorKind.
+//
+// Deprecated: use ErrorKind.
+type Kind = ErrorKind
+
 // The kinds of Error.
 const (
 	// Unauthorized: the server refused the key (401).
