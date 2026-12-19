@@ -177,7 +177,7 @@ func WithRootCAsPEM(pem []byte) Option {
 // copied too, with certificate verification forced on and no proxy for plain
 // http. With WithRootCAs the transport must be an *http.Transport without
 // DialTLS or DialTLSContext, or nil. Errors from this client are kept only as
-// text with the key removed, since they may carry the request.
+// their type name, since they may carry the request and its headers.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *config) error {
 		if hc == nil {
@@ -256,7 +256,7 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 	until := time.Now().Add(c.deadline)
 	for n := 1; ; n++ {
 		left := time.Until(until)
-		r, err, wait := c.attempt(ctx, key, body, max(time.Millisecond, min(c.timeout, left)))
+		r, err, wait := c.attempt(ctx, key, e.EventID, body, max(time.Millisecond, min(c.timeout, left)))
 		if wait == 0 {
 			if err != nil {
 				return Receipt{}, err
@@ -282,7 +282,7 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 
 // attempt returns a positive wait when the answer may be retried; err is
 // then what the send returns if it is not.
-func (c *Client) attempt(caller context.Context, key string, body []byte, timeout time.Duration) (Receipt, *Error, time.Duration) {
+func (c *Client) attempt(caller context.Context, key, id string, body []byte, timeout time.Duration) (Receipt, *Error, time.Duration) {
 	ctx, cancel := context.WithTimeout(caller, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
@@ -294,7 +294,7 @@ func (c *Client) attempt(caller context.Context, key string, body []byte, timeou
 	req.Header.Set("User-Agent", "vitnum-go/"+Version)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return c.failure(caller, key, err)
+		return c.failure(caller, err)
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
@@ -309,14 +309,14 @@ func (c *Client) attempt(caller context.Context, key string, body []byte, timeou
 		case errors.Is(err, errTooLarge):
 			data = nil
 		case err != nil && receipt:
-			return c.failure(caller, key, err)
+			return c.failure(caller, err)
 		case err != nil:
 			// The status is known; a body that stalls or breaks only loses
 			// the code.
 			data = nil
 		}
 	}
-	return answer(status, resp.Header, data)
+	return answer(status, resp.Header, data, id)
 }
 
 var errTooLarge = errors.New("vitnum: response body too large")
@@ -335,10 +335,10 @@ func read(resp *http.Response) ([]byte, error) {
 	return data, nil
 }
 
-func answer(status int, header http.Header, body []byte) (Receipt, *Error, time.Duration) {
+func answer(status int, header http.Header, body []byte, id string) (Receipt, *Error, time.Duration) {
 	switch status {
 	case http.StatusOK, http.StatusCreated:
-		r, ok := receipt(body)
+		r, ok := receipt(body, id)
 		if !ok {
 			return Receipt{}, unavailable(ReasonMalformedReceipt, 0, nil), 0
 		}
@@ -420,21 +420,46 @@ func jitter() time.Duration {
 	return time.Duration(1+rand.IntN(250)) * time.Millisecond
 }
 
-func receipt(body []byte) (Receipt, bool) {
+// receipt accepts a body only when it answers the event that was sent.
+func receipt(body []byte, sent string) (Receipt, bool) {
 	obj := decoded(body)
 	id, iok := obj["event_id"].(string)
 	hash, hok := obj["event_hash"].(string)
 	num, nok := obj["sequence_num"].(json.Number)
-	if !iok || !hok || !nok {
+	if !iok || id != sent || !hok || !lowerHex(hash) || !nok {
 		return Receipt{}, false
 	}
 	seq, err := strconv.ParseInt(string(num), 10, 64)
 	if err != nil || seq < 0 {
 		return Receipt{}, false
 	}
-	stream, _ := obj["stream"].(string)
-	mode, _ := obj["content_mode"].(string)
+	stream, sok := label(obj["stream"])
+	mode, mok := label(obj["content_mode"])
+	if !sok || !mok {
+		return Receipt{}, false
+	}
 	return Receipt{EventID: id, SequenceNum: seq, EventHash: hash, Stream: stream, ContentMode: mode}, true
+}
+
+// label reads an optional receipt label: absent or null, or a token.
+func label(v any) (string, bool) {
+	if v == nil {
+		return "", true
+	}
+	s, ok := v.(string)
+	return s, ok && token(s)
+}
+
+func lowerHex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		if (s[i] < '0' || s[i] > '9') && (s[i] < 'a' || s[i] > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func decoded(body []byte) map[string]any {

@@ -31,7 +31,7 @@ func event() Event {
 	return Event{EventID: "e1", AISystem: "claims-triage", Kind: "model.call", OccurredAt: at}
 }
 
-const receiptBody = `{"event_id":"e1","sequence_num":7,"event_hash":"abc"}`
+const receiptBody = `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab"}`
 
 type step func(w http.ResponseWriter, r *http.Request)
 
@@ -149,7 +149,7 @@ func wantReceipt(want Receipt) func(*testing.T, Receipt, error) {
 	}
 }
 
-var seven = Receipt{EventID: "e1", SequenceNum: 7, EventHash: "abc"}
+var seven = Receipt{EventID: "e1", SequenceNum: 7, EventHash: "abababababababababababababababababababababababababababababababab"}
 
 func TestAnswers(t *testing.T) {
 	t.Parallel()
@@ -162,18 +162,28 @@ func TestAnswers(t *testing.T) {
 	}{
 		{"201", []step{created}, 1, 0, wantReceipt(seven)},
 		{"200 retry of stored", []step{answerWith(200, receiptBody)}, 1, 0, wantReceipt(seven)},
-		{"200 labels", []step{answerWith(200, `{"event_id":"e1","sequence_num":0,"event_hash":"abc","stream":"s","content_mode":"hashed","x":1}`)}, 1, 0,
-			wantReceipt(Receipt{EventID: "e1", EventHash: "abc", Stream: "s", ContentMode: "hashed"})},
-		{"200 labels not strings", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abc","stream":1,"content_mode":null}`)}, 1, 0, wantReceipt(seven)},
+		{"200 labels", []step{answerWith(200, `{"event_id":"e1","sequence_num":0,"event_hash":"abababababababababababababababababababababababababababababababab","stream":"s","content_mode":"hashed","x":1}`)}, 1, 0,
+			wantReceipt(Receipt{EventID: "e1", EventHash: "abababababababababababababababababababababababababababababababab", Stream: "s", ContentMode: "hashed"})},
+		{"200 null labels", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":null,"content_mode":null}`)}, 1, 0, wantReceipt(seven)},
+		{"200 stream not string", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":1}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 stream control char", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":"a\u0001b"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 empty stream", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","stream":""}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 content_mode 65", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","content_mode":"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"200 content_mode 64", []step{answerWith(200, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab","content_mode":"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"}`)}, 1, 0,
+			wantReceipt(Receipt{EventID: "e1", SequenceNum: 7, EventHash: "abababababababababababababababababababababababababababababababab", ContentMode: "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"})},
+		{"201 other event_id", []step{answerWith(201, `{"event_id":"e2","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 uppercase hash", []step{answerWith(201, `{"event_id":"e1","sequence_num":7,"event_hash":"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 63 hex hash", []step{answerWith(201, `{"event_id":"e1","sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababa"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 hash not hex", []step{answerWith(201, `{"event_id":"e1","sequence_num":7,"event_hash":"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"200 not json", []step{answerWith(200, `ok`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"200 array", []step{answerWith(200, `[]`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"200 trailing", []step{answerWith(200, receiptBody+`{}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 negative seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":-1,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 float seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1.5,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 exponent seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1e2,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 string seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":"7","event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 negative seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":-1,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 float seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1.5,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 exponent seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":1e2,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 string seq", []step{answerWith(201, `{"event_id":"e1","sequence_num":"7","event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"201 no hash", []step{answerWith(201, `{"event_id":"e1","sequence_num":7}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
-		{"201 id not string", []step{answerWith(201, `{"event_id":1,"sequence_num":7,"event_hash":"abc"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
+		{"201 id not string", []step{answerWith(201, `{"event_id":1,"sequence_num":7,"event_hash":"abababababababababababababababababababababababababababababababab"}`)}, 1, 0, wantUnavailable(ReasonMalformedReceipt, 0)},
 		{"401", []step{answerWith(401, `{"error":"unauthorized"}`)}, 1, 0, func(t *testing.T, _ Receipt, err error) {
 			if !errors.Is(err, ErrUnauthorized) || vitnumError(t, err).Kind != Unauthorized {
 				t.Errorf("got %v", err)
@@ -662,7 +672,7 @@ func TestFailureReasons(t *testing.T) {
 		{ended, context.DeadlineExceeded, ReasonConnection, false},
 	}
 	for _, c := range cases {
-		_, e, wait := (&Client{}).failure(c.caller, "", c.err)
+		_, e, wait := (&Client{}).failure(c.caller, c.err)
 		if e.Reason != c.reason || (wait > 0) != c.retry || e.Err == nil {
 			t.Errorf("%v: got %s, wait %v", c.err, e.Reason, wait)
 		}

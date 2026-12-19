@@ -3,6 +3,7 @@ package vitnum
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"regexp"
@@ -23,6 +24,11 @@ type vectors struct {
 		Data   string `json:"data"`
 		Hex    string `json:"hex"`
 	} `json:"hmac_sha256"`
+	Depth struct {
+		Max      int      `json:"max_containers"`
+		Accepted []string `json:"accepted"`
+		Refused  []string `json:"refused"`
+	} `json:"jcs_depth"`
 	RFC3339 []struct {
 		Micros int64  `json:"unix_micros"`
 		Text   string `json:"text"`
@@ -367,5 +373,51 @@ func TestControlCharacters(t *testing.T) {
 		"\x7f\\\"\\\\/\u2028\""
 	if err != nil || string(got) != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestDepthVectors(t *testing.T) {
+	v := load(t)
+	if v.Depth.Max != maxDepth {
+		t.Fatalf("vectors say %d containers", v.Depth.Max)
+	}
+	arrays := func(n int, inner any) any {
+		for range n {
+			inner = []any{inner}
+		}
+		return inner
+	}
+	objects := func(n int) any {
+		var inner any = 1
+		for range n {
+			inner = map[string]any{"a": inner}
+		}
+		return inner
+	}
+	accepted := []struct {
+		v    any
+		want string
+	}{
+		{arrays(1000, 1), strings.Repeat("[", 1000) + "1" + strings.Repeat("]", 1000)},
+		{objects(1000), strings.Repeat(`{"a":`, 1000) + "1" + strings.Repeat("}", 1000)},
+		{arrays(999, []any{}), strings.Repeat("[", 1000) + strings.Repeat("]", 1000)},
+	}
+	if len(accepted) != len(v.Depth.Accepted) {
+		t.Fatalf("%d accepted vectors", len(v.Depth.Accepted))
+	}
+	for i, c := range accepted {
+		got, err := Canonical(c.v)
+		if err != nil || string(got) != c.want {
+			t.Errorf("accepted %d: %v", i, err)
+		}
+	}
+	refused := []any{arrays(1001, 1), objects(1001)}
+	if len(refused) != len(v.Depth.Refused) {
+		t.Fatalf("%d refused vectors", len(v.Depth.Refused))
+	}
+	for i, r := range refused {
+		if _, err := Canonical(r); !errors.Is(err, errDepth) {
+			t.Errorf("refused %d: %v", i, err)
+		}
 	}
 }

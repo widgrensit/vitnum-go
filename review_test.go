@@ -373,16 +373,18 @@ func TestInjectedCausesCleaned(t *testing.T) {
 		err    func(*http.Request) error
 		reason string
 		is     error
+		kind   string
 	}{
-		{func(r *http.Request) error { return &leaky{r} }, ReasonConnection, nil},
-		{func(r *http.Request) error { return fmt.Errorf("%w: %w", &leaky{r}, context.DeadlineExceeded) }, ReasonTimeout, context.DeadlineExceeded},
+		{func(r *http.Request) error { return &leaky{r} }, ReasonConnection, nil, "*vitnum.leaky"},
+		{func(r *http.Request) error { return fmt.Errorf("%w: %w", &leaky{r}, context.DeadlineExceeded) }, ReasonTimeout, context.DeadlineExceeded, "*fmt.wrapErrors"},
 	}
 	for _, c := range cases {
 		hc := &http.Client{Transport: leakyTransport{c.err}}
 		_, err := client(t, "https://vitnum.example.eu", WithAttempts(1), WithHTTPClient(hc)).Send(t.Context(), event())
 		e := vitnumError(t, err)
 		var l *leaky
-		if e.Reason != c.reason || errors.As(err, &l) || strings.Contains(err.Error(), testKey) || !strings.Contains(err.Error(), "redacted") {
+		if e.Reason != c.reason || errors.As(err, &l) || strings.Contains(err.Error(), testKey) ||
+			strings.Contains(err.Error(), "failed with") || e.Err.Error() != c.kind {
 			t.Errorf("got %v", err)
 		}
 		if c.is != nil && !errors.Is(err, c.is) {

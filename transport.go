@@ -5,11 +5,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 )
 
@@ -86,7 +86,7 @@ func proxy(next func(*http.Request) (*url.URL, error)) func(*http.Request) (*url
 	}
 }
 
-func (c *Client) failure(caller context.Context, key string, err error) (Receipt, *Error, time.Duration) {
+func (c *Client) failure(caller context.Context, err error) (Receipt, *Error, time.Duration) {
 	var (
 		roots  x509.SystemRootsError
 		nerr   net.Error
@@ -106,7 +106,7 @@ func (c *Client) failure(caller context.Context, key string, err error) (Receipt
 		reason, wait = ReasonConnection, transportWait+jitter()
 	}
 	if c.injected {
-		err = clean(err, key)
+		err = clean(err)
 	}
 	return Receipt{}, unavailable(reason, 0, err), wait
 }
@@ -128,18 +128,23 @@ func badTLS(err error) bool {
 		errors.Is(err, http.ErrSchemeMismatch)
 }
 
-// cause is an error from a caller's HTTP stack reduced to its text, with
-// only a well-known sentinel kept for errors.Is.
+// cause stands for an error from a caller's HTTP stack: only its type is
+// kept, never its fields or message, since it may hold the request and its
+// headers. A well-known sentinel stays reachable for errors.Is.
 type cause struct {
-	text string
+	kind string
 	base error
 }
 
-func (e *cause) Error() string { return e.text }
+func (e *cause) Error() string { return e.kind }
 func (e *cause) Unwrap() error { return e.base }
 
-func clean(err error, key string) error {
-	c := &cause{text: strings.ReplaceAll(err.Error(), key, "redacted")}
+func clean(err error) error {
+	inner := err
+	for next := errors.Unwrap(inner); next != nil; next = errors.Unwrap(inner) {
+		inner = next
+	}
+	c := &cause{kind: fmt.Sprintf("%T", inner)}
 	for _, base := range []error{context.DeadlineExceeded, context.Canceled, http.ErrSchemeMismatch, io.ErrUnexpectedEOF, io.EOF} {
 		if errors.Is(err, base) {
 			c.base = base
