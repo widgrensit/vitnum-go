@@ -18,8 +18,9 @@
 // A 503 or 429 that asks for a short wait, a 502, 504, timeout or lost
 // connection is retried with the same body, so the same event id is sent each
 // time and the server never records the event twice. Retries stop at the
-// deadline. Redirects are never followed. Proxies are taken from the
-// environment as net/http does (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
+// deadline. Redirects are never followed. Proxies for https URLs are taken
+// from the environment as net/http does (HTTPS_PROXY, NO_PROXY); a plain http
+// URL, allowed on loopback only, never goes through a proxy.
 //
 // Never put personal data in EventID, Kind, TraceID or ParentEventID: they
 // are hashed into the chain in the clear.
@@ -28,14 +29,12 @@ package vitnum
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -54,7 +53,7 @@ const (
 	defaultKeyEnv   = "VITNUM_KEY"
 	maxWait         = 2 * time.Second
 	transportWait   = 250 * time.Millisecond
-	maxBody         = 1 << 20
+	maxBody         = 64 << 10
 )
 
 // ErrInvalidOption is wrapped by every error New returns.
@@ -63,8 +62,9 @@ var ErrInvalidOption = errors.New("vitnum: invalid option")
 // Client sends events. It is safe for concurrent use.
 type Client struct {
 	endpoint string
-	key      string
+	key      func() string
 	keyEnv   string
+	injected bool
 	timeout  time.Duration
 	attempts int
 	deadline time.Duration
@@ -144,13 +144,13 @@ func WithDeadline(d time.Duration) Option {
 }
 
 // WithRootCAs trusts the given certificates instead of the system store, for
-// a server with a private CA.
+// a server with a private CA. The pool is copied; an empty pool is refused.
 func WithRootCAs(pool *x509.CertPool) Option {
 	return func(c *config) error {
-		if pool == nil {
+		if pool == nil || pool.Equal(x509.NewCertPool()) {
 			return invalid("root_cas")
 		}
-		c.roots = pool
+		c.roots = pool.Clone()
 		return nil
 	}
 }
@@ -167,9 +167,12 @@ func WithRootCAsPEM(pem []byte) Option {
 	}
 }
 
-// WithHTTPClient sets the HTTP client to send with. The client is copied and
-// the copy never follows redirects. With WithRootCAs its transport must be an
-// *http.Transport or nil.
+// WithHTTPClient sets the HTTP client to send with. The client is copied; the
+// copy never follows redirects and has no cookie jar. An *http.Transport is
+// copied too, with certificate verification forced on and no proxy for plain
+// http. With WithRootCAs the transport must be an *http.Transport without
+// DialTLS or DialTLSContext, or nil. Errors from this client are kept only as
+// text with the key removed, since they may carry the request.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *config) error {
 		if hc == nil {
@@ -180,10 +183,11 @@ func WithHTTPClient(hc *http.Client) Option {
 	}
 }
 
-// New makes a client for the server at url, which must be https except on
-// a loopback host and carry no user info, query or fragment.
-func New(url string, opts ...Option) (*Client, error) {
-	endpoint, err := endpoint(url)
+// New makes a client for the server at baseURL, which must be https except
+// on a loopback host and carry no user info, query or fragment. Make one
+// client and reuse it.
+func New(baseURL string, opts ...Option) (*Client, error) {
+	endpoint, err := endpoint(baseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -210,10 +214,18 @@ func New(url string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A literal key is kept in a closure: fmt and reflection based printers
+	// show a func value only as an address, even where Format is not called.
+	var key func() string
+	if cfg.keyEnv == "" {
+		literal := cfg.key
+		key = func() string { return literal }
+	}
 	return &Client{
 		endpoint: endpoint,
-		key:      cfg.key,
+		key:      key,
 		keyEnv:   cfg.keyEnv,
+		injected: cfg.http != nil,
 		timeout:  cfg.timeout,
 		attempts: cfg.attempts,
 		deadline: cfg.deadline,
@@ -229,8 +241,10 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, err
 	}
-	key := c.key
-	if c.keyEnv != "" {
+	var key string
+	if c.keyEnv == "" {
+		key = c.key()
+	} else {
 		var ok bool
 		if key, ok = envKey(c.keyEnv); !ok {
 			return Receipt{}, unavailable(ReasonKeyUnavailable, 0, nil)
@@ -246,7 +260,11 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 			}
 			return r, nil
 		}
-		if n >= c.attempts || !time.Now().Add(wait).Before(until) {
+		next := time.Now().Add(wait)
+		if n >= c.attempts || !next.Before(until) {
+			return Receipt{}, err
+		}
+		if end, ok := ctx.Deadline(); ok && !next.Before(end) {
 			return Receipt{}, err
 		}
 		timer := time.NewTimer(wait)
@@ -273,30 +291,45 @@ func (c *Client) attempt(caller context.Context, key string, body []byte, timeou
 	req.Header.Set("User-Agent", "vitnum-go/"+Version)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return failure(caller, err)
+		return c.failure(caller, key, err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	if err != nil {
-		return failure(caller, err)
+	status := resp.StatusCode
+	var data []byte
+	switch status {
+	case http.StatusUnauthorized, http.StatusConflict, http.StatusTooManyRequests,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	default:
+		data, err = read(resp)
+		receipt := status == http.StatusOK || status == http.StatusCreated
+		switch {
+		case errors.Is(err, errTooLarge):
+			data = nil
+		case err != nil && receipt:
+			return c.failure(caller, key, err)
+		case err != nil:
+			// The status is known; a body that stalls or breaks only loses
+			// the code.
+			data = nil
+		}
 	}
-	return answer(resp.StatusCode, resp.Header, data)
+	return answer(status, resp.Header, data)
 }
 
-func failure(caller context.Context, err error) (Receipt, *Error, time.Duration) {
-	var roots x509.SystemRootsError
-	var nerr net.Error
-	switch {
-	case caller.Err() != nil:
-		return Receipt{}, unavailable(ReasonConnection, 0, caller.Err()), 0
-	case errors.As(err, &roots):
-		return Receipt{}, unavailable(ReasonConfig, 0, err), 0
-	case badTLS(err):
-		return Receipt{}, unavailable(ReasonTLS, 0, err), 0
-	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &nerr) && nerr.Timeout():
-		return Receipt{}, unavailable(ReasonTimeout, 0, err), transportWait + jitter()
+var errTooLarge = errors.New("vitnum: response body too large")
+
+func read(resp *http.Response) ([]byte, error) {
+	if resp.ContentLength > maxBody {
+		return nil, errTooLarge
 	}
-	return Receipt{}, unavailable(ReasonConnection, 0, err), transportWait + jitter()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxBody {
+		return nil, errTooLarge
+	}
+	return data, nil
 }
 
 func answer(status int, header http.Header, body []byte) (Receipt, *Error, time.Duration) {
@@ -308,17 +341,23 @@ func answer(status int, header http.Header, body []byte) (Receipt, *Error, time.
 		}
 		return r, nil, 0
 	case http.StatusUnauthorized:
-		return Receipt{}, ErrUnauthorized, 0
+		return Receipt{}, &Error{Kind: Unauthorized}, 0
 	case http.StatusConflict:
-		return Receipt{}, ErrEventIDConflict, 0
+		return Receipt{}, &Error{Kind: EventIDConflict}, 0
 	case http.StatusBadRequest:
 		obj := decoded(body)
 		field, fok := obj["field"].(string)
 		code, cok := obj["code"].(string)
-		if obj["error"] == "invalid_event" && fok && cok {
-			return Receipt{}, &Error{Kind: InvalidEvent, Field: field, Code: code}, 0
+		if obj["error"] != "invalid_event" || !fok || !cok {
+			return Receipt{}, refused(status, obj), 0
 		}
-		return Receipt{}, refused(status, obj), 0
+		if !token(field) {
+			return Receipt{}, &Error{Kind: Refused, Status: status, Code: "unknown"}, 0
+		}
+		if !token(code) {
+			code = "unknown"
+		}
+		return Receipt{}, &Error{Kind: InvalidEvent, Field: field, Code: code}, 0
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		err := busy(status)
 		wait, ok := retryAfter(header.Get("Retry-After"))
@@ -339,23 +378,35 @@ func busy(status int) *Error {
 
 func refused(status int, obj map[string]any) *Error {
 	code, ok := obj["error"].(string)
-	if !ok {
+	if !ok || !token(code) {
 		code = "unknown"
 	}
 	return &Error{Kind: Refused, Status: status, Code: code}
 }
 
-// retryAfter reads the leading non-negative integer as seconds; anything
-// else means one second. ok is false when the wait is too long to retry.
-func retryAfter(value string) (time.Duration, bool) {
-	end := 0
-	for end < len(value) && value[end] >= '0' && value[end] <= '9' {
-		end++
+// token reports whether a code or field from a response is 1 to 64
+// printable ASCII characters.
+func token(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
 	}
-	if end == 0 {
+	for i := range len(s) {
+		if s[i] < 33 || s[i] > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+// retryAfter reads one or more ASCII digits, optionally surrounded by
+// spaces, as seconds; anything else means one second. ok is false when the
+// wait is too long to retry.
+func retryAfter(value string) (time.Duration, bool) {
+	value = strings.Trim(value, " ")
+	if value == "" || strings.Trim(value, "0123456789") != "" {
 		return time.Second, true
 	}
-	secs, err := strconv.ParseInt(value[:end], 10, 64)
+	secs, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || secs > int64(maxWait/time.Second) {
 		return 0, false
 	}
@@ -364,23 +415,6 @@ func retryAfter(value string) (time.Duration, bool) {
 
 func jitter() time.Duration {
 	return time.Duration(1+rand.IntN(250)) * time.Millisecond
-}
-
-// badTLS reports TLS failures, which a retry cannot fix. A plain HTTP
-// server on an https URL is one: net/http reports it as ErrSchemeMismatch.
-func badTLS(err error) bool {
-	var (
-		verify    *tls.CertificateVerificationError
-		authority x509.UnknownAuthorityError
-		hostname  x509.HostnameError
-		cert      x509.CertificateInvalidError
-		alert     tls.AlertError
-		record    tls.RecordHeaderError
-	)
-	return errors.As(err, &verify) || errors.As(err, &authority) ||
-		errors.As(err, &hostname) || errors.As(err, &cert) ||
-		errors.As(err, &alert) || errors.As(err, &record) ||
-		errors.Is(err, http.ErrSchemeMismatch)
 }
 
 func receipt(body []byte) (Receipt, bool) {
@@ -444,36 +478,6 @@ func validKey(key string) bool {
 func envKey(name string) (string, bool) {
 	key, ok := os.LookupEnv(name)
 	return key, ok && validKey(key)
-}
-
-func httpClient(hc *http.Client, roots *x509.CertPool) (*http.Client, error) {
-	var cp http.Client
-	if hc != nil {
-		cp = *hc
-	}
-	if hc == nil || roots != nil {
-		var base *http.Transport
-		switch t := cp.Transport.(type) {
-		case nil:
-			base = http.DefaultTransport.(*http.Transport)
-		case *http.Transport:
-			base = t
-		default:
-			return nil, invalid("root_cas")
-		}
-		tr := base.Clone()
-		if roots != nil {
-			if tr.TLSClientConfig == nil {
-				tr.TLSClientConfig = &tls.Config{}
-			}
-			tr.TLSClientConfig.RootCAs = roots
-		}
-		cp.Transport = tr
-	}
-	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &cp, nil
 }
 
 func invalid(name string) error {

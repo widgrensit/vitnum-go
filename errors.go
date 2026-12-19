@@ -2,13 +2,13 @@ package vitnum
 
 import "fmt"
 
-// Kind tells the cases of Error apart.
-type Kind int
+// ErrorKind tells the cases of Error apart.
+type ErrorKind int
 
 // The kinds of Error.
 const (
 	// Unauthorized: the server refused the key (401).
-	Unauthorized Kind = iota + 1
+	Unauthorized ErrorKind = iota + 1
 	// EventIDConflict: the server holds a different event with this id (409).
 	EventIDConflict
 	// InvalidEvent: the server refused a field of the event; see Field and Code.
@@ -19,7 +19,7 @@ const (
 	Unavailable
 )
 
-func (k Kind) String() string {
+func (k ErrorKind) String() string {
 	switch k {
 	case Unauthorized:
 		return "unauthorized"
@@ -32,7 +32,7 @@ func (k Kind) String() string {
 	case Unavailable:
 		return "unavailable"
 	}
-	return fmt.Sprintf("Kind(%d)", int(k))
+	return fmt.Sprintf("ErrorKind(%d)", int(k))
 }
 
 // Reasons an Error of kind Unavailable gives. They are the same in every
@@ -76,9 +76,10 @@ var (
 )
 
 // Error is a send that failed. Use errors.As to read it, or errors.Is with
-// one of the Err values to test its kind.
+// one of the Err values to test its kind. Every failure is a new value; the
+// Err values are only for errors.Is.
 type Error struct {
-	Kind   Kind
+	Kind   ErrorKind
 	Field  string // InvalidEvent
 	Code   string // InvalidEvent, Refused
 	Status int    // Refused; Unavailable with a status reason

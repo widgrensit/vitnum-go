@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -197,7 +198,9 @@ func TestAnswers(t *testing.T) {
 		{"429 retry-after 0", []step{answerWith(429, ``, "Retry-After", "0"), created}, 2, 0, wantReceipt(seven)},
 		{"503 retry-after 1", []step{answerWith(503, ``, "Retry-After", "1"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after 2", []step{answerWith(503, ``, "Retry-After", "2"), created}, 2, 2 * time.Second, wantReceipt(seven)},
-		{"503 retry-after 1 with text", []step{answerWith(503, ``, "Retry-After", "1 second"), created}, 2, time.Second, wantReceipt(seven)},
+		{"503 retry-after 3 with text", []step{answerWith(503, ``, "Retry-After", "3 seconds"), created}, 2, time.Second, wantReceipt(seven)},
+		{"503 retry-after plus sign", []step{answerWith(503, ``, "Retry-After", "+0"), created}, 2, time.Second, wantReceipt(seven)},
+		{"503 retry-after date", []step{answerWith(503, ``, "Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after missing", []step{answerWith(503, ``), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after abc", []step{answerWith(503, ``, "Retry-After", "abc"), created}, 2, time.Second, wantReceipt(seven)},
 		{"503 retry-after negative", []step{answerWith(503, ``, "Retry-After", "-5"), created}, 2, time.Second, wantReceipt(seven)},
@@ -456,9 +459,13 @@ func TestConnectionRefusedRetried(t *testing.T) {
 	c := client(t, url, WithAttempts(2), WithHTTPClient(&http.Client{Transport: rt}))
 	_, err := c.Send(t.Context(), event())
 	wantUnavailable(ReasonConnection, 0)(t, Receipt{}, err)
-	var op *net.OpError
-	if !errors.As(err, &op) || rt.n.Load() != 2 {
+	if rt.n.Load() != 2 {
 		t.Errorf("got %v after %d attempts", err, rt.n.Load())
+	}
+	_, err = client(t, url, WithAttempts(1)).Send(t.Context(), event())
+	var op *net.OpError
+	if !errors.As(err, &op) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -468,9 +475,13 @@ func TestDNSFailureRetried(t *testing.T) {
 	c := client(t, "https://vitnum.invalid", WithAttempts(2), WithHTTPClient(&http.Client{Transport: rt}))
 	_, err := c.Send(t.Context(), event())
 	wantUnavailable(ReasonConnection, 0)(t, Receipt{}, err)
-	var dns *net.DNSError
-	if !errors.As(err, &dns) || rt.n.Load() != 2 {
+	if rt.n.Load() != 2 {
 		t.Errorf("got %v after %d attempts", err, rt.n.Load())
+	}
+	_, err = client(t, "https://vitnum.invalid", WithAttempts(1)).Send(t.Context(), event())
+	var dns *net.DNSError
+	if !errors.As(err, &dns) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -651,7 +662,7 @@ func TestFailureReasons(t *testing.T) {
 		{ended, context.DeadlineExceeded, ReasonConnection, false},
 	}
 	for _, c := range cases {
-		_, e, wait := failure(c.caller, c.err)
+		_, e, wait := (&Client{}).failure(c.caller, "", c.err)
 		if e.Reason != c.reason || (wait > 0) != c.retry || e.Err == nil {
 			t.Errorf("%v: got %s, wait %v", c.err, e.Reason, wait)
 		}
@@ -775,6 +786,9 @@ func TestOptionsRefused(t *testing.T) {
 		"deadline 0":       WithDeadline(0),
 		"deadline -1":      WithDeadline(-1),
 		"nil pool":         WithRootCAs(nil),
+		"empty pool":       WithRootCAs(x509.NewCertPool()),
+		"empty pem":        WithRootCAsPEM(nil),
+		"blank pem":        WithRootCAsPEM([]byte(" \n")),
 		"bad pem":          WithRootCAsPEM([]byte("not a certificate")),
 		"nil http client":  WithHTTPClient(nil),
 		"nil option":       nil,
@@ -783,9 +797,13 @@ func TestOptionsRefused(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	pool := x509.NewCertPool()
+	pool := serveTLS(t).pool()
 	if _, err := New("https://h", WithKey(testKey), WithHTTPClient(custom), WithRootCAs(pool)); !errors.Is(err, ErrInvalidOption) {
 		t.Errorf("roots with a custom round tripper: %v", err)
+	}
+	dialTLS := &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no") }}
+	if _, err := New("https://h", WithKey(testKey), WithHTTPClient(&http.Client{Transport: dialTLS}), WithRootCAs(pool)); !errors.Is(err, ErrInvalidOption) {
+		t.Errorf("roots with DialTLSContext: %v", err)
 	}
 }
 
@@ -803,7 +821,21 @@ func TestKeyNeverPrinted(t *testing.T) {
 	}
 	_, sendErr := literal.Send(t.Context(), event())
 	_, newErr := New(srv.URL, WithKey(testKey+" "))
-	values := []any{literal, *literal, env, *env, opts, sendErr, newErr, []*Client{literal}, map[string]any{"c": literal}}
+	type service struct {
+		c    Client
+		Name string
+	}
+	type exported struct{ C Client }
+	values := []any{
+		literal, *literal, env, *env, opts, sendErr, newErr, []*Client{literal}, map[string]any{"c": literal},
+		service{c: *literal}, &service{c: *literal}, exported{*literal}, []Client{*literal}, map[string]Client{"a": *literal},
+	}
+	var text, js strings.Builder
+	slog.New(slog.NewTextHandler(&text, nil)).Info("x", "svc", service{c: *literal}, "client", literal)
+	slog.New(slog.NewJSONHandler(&js, nil)).Info("x", "svc", service{c: *literal}, "client", literal)
+	if strings.Contains(text.String(), testKey) || strings.Contains(js.String(), testKey) {
+		t.Errorf("slog printed the key: %s %s", text.String(), js.String())
+	}
 	for _, v := range values {
 		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
 			if out := fmt.Sprintf(verb, v); strings.Contains(out, testKey) || strings.Contains(out, "0123456789abcdef") {
@@ -835,8 +867,8 @@ func TestErrorText(t *testing.T) {
 			t.Errorf("got %q, want %q", e.Error(), want)
 		}
 	}
-	kinds := fmt.Sprint(Unauthorized, EventIDConflict, InvalidEvent, Refused, Unavailable, Kind(0))
-	if kinds != "unauthorized event_id_conflict invalid_event refused unavailable Kind(0)" {
+	kinds := fmt.Sprint(Unauthorized, EventIDConflict, InvalidEvent, Refused, Unavailable, ErrorKind(0))
+	if kinds != "unauthorized event_id_conflict invalid_event refused unavailable ErrorKind(0)" {
 		t.Errorf("kinds %s", kinds)
 	}
 	inner := errors.New("inner")
