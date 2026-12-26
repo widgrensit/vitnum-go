@@ -22,6 +22,10 @@
 // from the environment as net/http does (HTTPS_PROXY, NO_PROXY); a plain http
 // URL, allowed on loopback only, never goes through a proxy.
 //
+// To let the server tell a lost event from one that never happened, send
+// through a numbered Source (see Client.NewSource). Kinds starting
+// "vitnum." are the source's own and refused by Send.
+//
 // Never put personal data in EventID, Kind, TraceID or ParentEventID: they
 // are hashed into the chain in the clear.
 package vitnum
@@ -240,10 +244,17 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 // a stored event. Failures are *Error values; an Event that cannot be sent
 // gives an ordinary error before anything is sent. ctx bounds the whole send.
 func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
+	if reserved(e.Kind) {
+		return Receipt{}, errReservedKind
+	}
 	body, err := e.encode()
 	if err != nil {
 		return Receipt{}, err
 	}
+	return c.post(ctx, e.EventID, body)
+}
+
+func (c *Client) post(ctx context.Context, id string, body []byte) (Receipt, error) {
 	var key string
 	if c.keyEnv == "" {
 		key = c.key.get()
@@ -256,7 +267,7 @@ func (c *Client) Send(ctx context.Context, e Event) (Receipt, error) {
 	until := time.Now().Add(c.deadline)
 	for n := 1; ; n++ {
 		left := time.Until(until)
-		r, err, wait := c.attempt(ctx, key, e.EventID, body, max(time.Millisecond, min(c.timeout, left)))
+		r, err, wait := c.attempt(ctx, key, id, body, max(time.Millisecond, min(c.timeout, left)))
 		if wait == 0 {
 			if err != nil {
 				return Receipt{}, err
@@ -300,7 +311,7 @@ func (c *Client) attempt(caller context.Context, key, id string, body []byte, ti
 	status := resp.StatusCode
 	var data []byte
 	switch status {
-	case http.StatusUnauthorized, http.StatusConflict, http.StatusTooManyRequests,
+	case http.StatusUnauthorized, http.StatusTooManyRequests,
 		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 	default:
 		data, err = read(resp)
@@ -346,7 +357,11 @@ func answer(status int, header http.Header, body []byte, id string) (Receipt, *E
 	case http.StatusUnauthorized:
 		return Receipt{}, &Error{Kind: Unauthorized}, 0
 	case http.StatusConflict:
-		return Receipt{}, &Error{Kind: EventIDConflict}, 0
+		err := refused(status, decoded(body))
+		if err.Code == "event_id_conflict" || err.Code == "unknown" {
+			return Receipt{}, &Error{Kind: EventIDConflict}, 0
+		}
+		return Receipt{}, err, 0
 	case http.StatusBadRequest:
 		obj := decoded(body)
 		field, fok := obj["field"].(string)
@@ -435,10 +450,28 @@ func receipt(body []byte, sent string) (Receipt, bool) {
 	}
 	stream, sok := label(obj["stream"])
 	mode, mok := label(obj["content_mode"])
-	if !sok || !mok {
+	beat, bok := interval(obj["heartbeat_interval"])
+	if !sok || !mok || !bok {
 		return Receipt{}, false
 	}
-	return Receipt{EventID: id, SequenceNum: seq, EventHash: hash, Stream: stream, ContentMode: mode}, true
+	return Receipt{EventID: id, SequenceNum: seq, EventHash: hash, Stream: stream, ContentMode: mode, HeartbeatInterval: beat}, true
+}
+
+// interval reads an optional heartbeat interval: absent or null, or 1 to
+// 86400 seconds.
+func interval(v any) (int, bool) {
+	if v == nil {
+		return 0, true
+	}
+	num, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(string(num), 10, 64)
+	if err != nil || n < 1 || n > 86400 {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // label reads an optional receipt label: absent or null, or a token.

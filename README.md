@@ -35,11 +35,42 @@ not held in the client; `vitnum.WithKeyEnv` names another variable and
 test it with `errors.Is(err, vitnum.ErrUnauthorized)` and the other `Err`
 values, or read it with `errors.As`. An unavailable server gives a `Reason`
 (`status_429`, `status_502`, `status_503`, `status_504`, `timeout`,
-`connection`, `tls`, `config`, `malformed_receipt` or `key_unavailable`) and
+`connection`, `tls`, `config`, `malformed_receipt`, `key_unavailable` or
+`source_closed`) and
 the underlying error through `Unwrap`; a cancelled context is `connection`.
 Make one client and reuse it: it is safe for concurrent use and keeps its
 connections open. Strings in an event, its payload included, must be valid
 UTF-8.
+
+## Numbered sources
+
+```go
+source, err := client.NewSource("claims-triage")
+if err != nil {
+	return err
+}
+receipt, err := source.Send(ctx, event)
+// ...
+err = source.Close(ctx)
+```
+
+A source numbers every event it sends for one AI system, so the server can
+tell a lost event from one that never happened. Make one per AI system when
+your program starts and close it when it stops; a restart is a new source.
+
+- An event sent again with the same `EventID` after an unavailable error
+  keeps its number.
+- A number the server refused the event for (a 4xx) is sent as
+  `vitnum.refused`, so the chain shows a refusal there and not a gap.
+- If the AI system has a heartbeat interval, the source sends
+  `vitnum.heartbeat` whenever it has been quiet that long, and resends one
+  that did not arrive with the same number.
+- `Close` sends any heartbeat still waiting, then `vitnum.source_closed`.
+  A source that is never closed is reported silent.
+
+Kinds starting `vitnum.` are the source's own; `Send` refuses them. A 409
+other than a reused event id is a `Refused` error with its code, such as
+`source_closed`.
 
 ## Content as a commitment
 
