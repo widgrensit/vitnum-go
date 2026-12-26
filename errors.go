@@ -14,7 +14,9 @@ type Kind = ErrorKind
 const (
 	// Unauthorized: the server refused the key (401).
 	Unauthorized ErrorKind = iota + 1
-	// EventIDConflict: the server holds a different event with this id (409).
+	// EventIDConflict: the server holds a different event with this id (409
+	// event_id_conflict). Any other 409 is Refused with its code, such as
+	// source_closed.
 	EventIDConflict
 	// InvalidEvent: the server refused a field of the event; see Field and Code.
 	InvalidEvent
@@ -65,6 +67,8 @@ const (
 	ReasonMalformedReceipt = "malformed_receipt"
 	// ReasonKeyUnavailable: the key's environment variable is unset or invalid.
 	ReasonKeyUnavailable = "key_unavailable"
+	// ReasonSourceClosed: the Source has been closed.
+	ReasonSourceClosed = "source_closed"
 )
 
 var (

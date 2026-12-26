@@ -39,6 +39,9 @@ type Receipt struct {
 	EventHash   string
 	Stream      string
 	ContentMode string
+	// HeartbeatInterval is the AI system's heartbeat interval in seconds
+	// now, 0 for none.
+	HeartbeatInterval int
 }
 
 type body struct {
@@ -50,24 +53,34 @@ type body struct {
 	ParentEventID string          `json:"parent_event_id,omitempty"`
 	Payload       json.RawMessage `json:"payload,omitempty"`
 	PayloadHash   string          `json:"payload_hash,omitempty"`
+	Source        string          `json:"source,omitempty"`
+	SourceSeq     int64           `json:"source_seq,omitempty"`
 }
 
 func (e Event) encode() ([]byte, error) {
+	b, err := e.fields()
+	if err != nil {
+		return nil, err
+	}
+	return b.encode()
+}
+
+func (e Event) fields() (body, error) {
 	if e.Payload != nil && e.PayloadHash != "" {
-		return nil, errors.New("vitnum: event has both Payload and PayloadHash")
+		return body{}, errors.New("vitnum: event has both Payload and PayloadHash")
 	}
 	at := e.OccurredAtText
 	switch {
 	case at != "" && !e.OccurredAt.IsZero():
-		return nil, errors.New("vitnum: event has both OccurredAt and OccurredAtText")
+		return body{}, errors.New("vitnum: event has both OccurredAt and OccurredAtText")
 	case at == "" && e.OccurredAt.IsZero():
-		return nil, errors.New("vitnum: event has no OccurredAt")
+		return body{}, errors.New("vitnum: event has no OccurredAt")
 	case at == "":
 		at = rfc3339(e.OccurredAt)
 	}
 	for _, field := range []string{e.EventID, e.AISystem, e.Kind, at, e.TraceID, e.ParentEventID, e.PayloadHash} {
 		if !utf8.ValidString(field) {
-			return nil, errUTF8
+			return body{}, errUTF8
 		}
 	}
 	b := body{
@@ -81,14 +94,18 @@ func (e Event) encode() ([]byte, error) {
 	}
 	if e.Payload != nil {
 		if err := walk(reflect.ValueOf(e.Payload), 0); err != nil {
-			return nil, err
+			return body{}, err
 		}
 		payload, err := marshal(e.Payload)
 		if err != nil {
-			return nil, err
+			return body{}, err
 		}
 		b.Payload = payload
 	}
+	return b, nil
+}
+
+func (b body) encode() ([]byte, error) {
 	data, err := marshal(b)
 	if err != nil {
 		return nil, err
